@@ -48,6 +48,7 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 API_BASE = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
 WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
 PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+VERSION = (os.environ.get("RENDER_GIT_COMMIT") or os.environ.get("GIT_COMMIT") or "dev")[:7]
 MAX_UPLOAD_MB = int(os.environ.get("TELEGRAM_MAX_UPLOAD_MB", "49"))
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 ALLOWED_CHAT_IDS = {
@@ -354,6 +355,7 @@ def health() -> JSONResponse:
     return JSONResponse({
         "app": "ROUBO Telegram bot",
         "status": "running",
+        "version": VERSION,
         "configured": bool(TOKEN),
         "webhook_url": f"{PUBLIC_URL}/telegram" if PUBLIC_URL else "",
         "max_upload_mb": MAX_UPLOAD_MB,
@@ -393,6 +395,7 @@ def stats(request: Request) -> JSONResponse:
     with _RECENT_LOCK:
         recent = list(_RECENT)
     return JSONResponse({
+        "version": VERSION,
         "configured": bool(TOKEN),
         "sent": sum(1 for item in recent if item.get("sent")),
         "failed": sum(1 for item in recent if not item.get("sent")),
