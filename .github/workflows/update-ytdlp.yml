@@ -50,6 +50,41 @@ jobs:
           set -eu
           sed -i -E "s/(yt-dlp\[[^]]*\]==)[0-9][0-9.]*/\1${{ steps.check.outputs.latest }}/" backend/requirements.txt
           grep -E '^yt-dlp' backend/requirements.txt
+
+      - name: Try the new release against a real link before shipping it
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -eu
+          python3 -m pip install --quiet --disable-pip-version-check -r backend/requirements.txt
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "backend")
+          import main
+
+          url = "https://www.tiktok.com/@tiktok/video/7620934664189955359"
+          try:
+              info = main._extract_info(url)
+          except Exception as exc:  # noqa: BLE001
+              text = f"{type(exc).__name__}: {exc}".lower()
+              # GitHub runners are datacenter IPs too, so a block or a rate limit
+              # says nothing about the new release. Anything else does.
+              soft = ("blocked", "rate-limit", "rate limit", "login required",
+                      "checkpoint", "timed out", "timeout", "connection")
+              if any(word in text for word in soft):
+                  print("extraction was refused from this runner, not a verdict on the release:")
+                  print(text[:300])
+                  sys.exit(0)
+              raise
+          formats = info.get("formats") or []
+          if not formats:
+              sys.exit("the new yt-dlp returned no formats for a known good link")
+          print(f"new yt-dlp works: {len(formats)} formats for the test link")
+          PY
+
+      - name: Commit the bump
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -eu
           git config user.name "ROUBO build agent"
           git config user.email "marcoemad551@gmail.com"
           git add backend/requirements.txt
