@@ -55,6 +55,11 @@ ALLOWED_CHAT_IDS = {
     if part.strip().lstrip("-").isdigit()
 }
 COOLDOWN_SECONDS = int(os.environ.get("CHAT_COOLDOWN_SECONDS", "10"))
+# The extractor clamps a quality request to a maximum short side, so a number
+# higher than any real video means "whatever the post actually has". Nothing is
+# re-encoded and nothing is branded: the file goes out as the platform serves it.
+BEST_QUALITY = os.environ.get("BEST_QUALITY", "9999")
+LOWER_QUALITY = os.environ.get("LOWER_QUALITY", "720")
 
 WELCOME = (
     "ابعتلي لينك فيديو من تيك توك أو انستجرام وأنا أنزّله وأبعتهولك هنا.\n"
@@ -221,17 +226,17 @@ def fetch_and_send(chat_id: int, url: str) -> None:
 
     try:
         send_chat_action(chat_id)
-        info = roubo._resolve(cleaned, "1080")
-        path = roubo._download_file(cleaned, info["pick"], "1080")
+        info = roubo._resolve(cleaned, BEST_QUALITY)
+        path = roubo._download_file(cleaned, info["pick"], BEST_QUALITY)
         note = ""
 
         if os.path.getsize(path) > MAX_UPLOAD_BYTES:
             cleanup(path)
             path = None
             try:
-                lower = roubo._resolve(cleaned, "720")
-                path = roubo._download_file(cleaned, lower["pick"], "720")
-                note = "نسخة 720"
+                lower = roubo._resolve(cleaned, LOWER_QUALITY)
+                path = roubo._download_file(cleaned, lower["pick"], LOWER_QUALITY)
+                note = f"نسخة {LOWER_QUALITY}"
             except Exception as exc:
                 log.info("720 fallback failed: %s", exc)
                 path = None
