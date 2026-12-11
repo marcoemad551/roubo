@@ -1,0 +1,356 @@
+"""ROUBO Telegram bot.
+
+Takes a TikTok / Instagram link in a Telegram chat and replies with the video
+file itself, plus its title and resolution.
+
+The download work is not reimplemented here: this module imports the hardened
+extractor from ../backend/main.py (format selection, curl_cffi impersonation,
+ffmpeg muxing, the Arabic error messages, the size guard) and only adds the
+Telegram side of things.
+
+Configuration (environment):
+  TELEGRAM_TOKEN            bot token from @BotFather. Without it the service
+                            still answers /health but cannot talk to Telegram.
+  TELEGRAM_WEBHOOK_SECRET   random string Telegram must echo back in the
+                            X-Telegram-Bot-Api-Secret-Token header.
+  PUBLIC_URL                public base URL of this service. Defaults to
+                            Render's RENDER_EXTERNAL_URL.
+  TELEGRAM_MAX_UPLOAD_MB    hard cap for what we send (Telegram allows 50).
+  ALLOWED_CHAT_IDS          optional comma-separated chat ids. Empty = anyone.
+"""
+
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import OrderedDict
+from pathlib import Path
+from typing import Optional
+
+import requests
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+
+BACKEND_DIR = Path(__file__).resolve().parent.parent / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+import main as roubo  # noqa: E402  the hardened ROUBO extractor
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("roubo-bot")
+
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+API_BASE = os.environ.get("TELEGRAM_API_BASE", "https://api.telegram.org").rstrip("/")
+WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+PUBLIC_URL = (os.environ.get("PUBLIC_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+MAX_UPLOAD_MB = int(os.environ.get("TELEGRAM_MAX_UPLOAD_MB", "49"))
+MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
+ALLOWED_CHAT_IDS = {
+    int(part) for part in os.environ.get("ALLOWED_CHAT_IDS", "").replace(" ", "").split(",")
+    if part.strip().lstrip("-").isdigit()
+}
+COOLDOWN_SECONDS = int(os.environ.get("CHAT_COOLDOWN_SECONDS", "10"))
+
+WELCOME = (
+    "ابعتلي لينك فيديو من تيك توك أو انستجرام وأنا أنزّله وأبعتهولك هنا.\n"
+    "مثال: https://www.tiktok.com/@user/video/1234567890"
+)
+WORKING = "ثانية واحدة، بنزّل الفيديو..."
+TOO_BIG = (
+    "الفيديو أكبر من {mb} ميجا، وتليجرام مش بيسمح للبوتات تبعت ملفات أكبر من ٥٠ ميجا. "
+    "جرّب فيديو أقصر أو من حساب تاني."
+)
+NOT_ALLOWED = "معلش، البوت ده مش متاح لك."
+FALLBACK_ERROR = "مش قادر أجيب الفيديو ده. جرّب لينك تاني أو حاول بعد شوية."
+
+
+# --------------------------------------------------------------------------
+# Telegram transport
+# --------------------------------------------------------------------------
+
+
+def tg(method: str, data: Optional[dict] = None, files: Optional[dict] = None, timeout: int = 180):
+    """Call one Bot API method. Returns the parsed JSON body."""
+    if not TOKEN:
+        raise RuntimeError("TELEGRAM_TOKEN is not configured")
+    url = f"{API_BASE}/bot{TOKEN}/{method}"
+    response = requests.post(url, data=data, files=files, timeout=timeout)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {"ok": False, "description": response.text[:200]}
+    if not payload.get("ok"):
+        log.warning("telegram %s failed: %s", method, payload.get("description"))
+    return payload
+
+
+def send_message(chat_id: int, text: str) -> None:
+    tg("sendMessage", data={"chat_id": chat_id, "text": text}, timeout=30)
+
+
+def send_chat_action(chat_id: int, action: str = "upload_video") -> None:
+    tg("sendChatAction", data={"chat_id": chat_id, "action": action}, timeout=30)
+
+
+def set_webhook() -> None:
+    """Point Telegram at this service. Runs on startup when a token exists."""
+    if not TOKEN or not PUBLIC_URL:
+        log.info("webhook not registered (token=%s url=%s)", bool(TOKEN), PUBLIC_URL or "-")
+        return
+    data = {
+        "url": f"{PUBLIC_URL}/telegram",
+        "allowed_updates": '["message"]',
+        "drop_pending_updates": "false",
+    }
+    if WEBHOOK_SECRET:
+        data["secret_token"] = WEBHOOK_SECRET
+    result = tg("setWebhook", data=data, timeout=30)
+    log.info("setWebhook -> %s %s", result.get("ok"), result.get("description", ""))
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+_COOLDOWN: dict = {}
+_COOLDOWN_LOCK = threading.Lock()
+_SEEN: "OrderedDict[int, float]" = OrderedDict()
+_SEEN_LOCK = threading.Lock()
+
+
+def first_url(text: str) -> Optional[str]:
+    match = URL_RE.search(text or "")
+    return match.group(0).rstrip(").,;!") if match else None
+
+
+def allowed(chat_id: int) -> bool:
+    return not ALLOWED_CHAT_IDS or chat_id in ALLOWED_CHAT_IDS
+
+
+def cooling_down(chat_id: int) -> bool:
+    now = time.time()
+    with _COOLDOWN_LOCK:
+        last = _COOLDOWN.get(chat_id, 0)
+        if now - last < COOLDOWN_SECONDS:
+            return True
+        _COOLDOWN[chat_id] = now
+        return False
+
+
+def already_seen(update_id: Optional[int]) -> bool:
+    """Telegram retries a webhook it could not deliver; answer each update once."""
+    if update_id is None:
+        return False
+    with _SEEN_LOCK:
+        if update_id in _SEEN:
+            return True
+        _SEEN[update_id] = time.time()
+        while len(_SEEN) > 500:
+            _SEEN.popitem(last=False)
+    return False
+
+
+def probe_video(path: str) -> dict:
+    """Width, height and duration straight from the downloaded file."""
+    info = {"width": None, "height": None, "duration": None}
+    if not roubo.FFMPEG:
+        return info
+    try:
+        out = subprocess.run(
+            [roubo.FFMPEG, "-i", path],
+            capture_output=True, text=True, timeout=30,
+        ).stderr
+    except Exception:
+        return info
+    size = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", out, re.S)
+    if size:
+        info["width"], info["height"] = int(size.group(1)), int(size.group(2))
+    length = re.search(r"Duration: (\d+):(\d+):(\d+)", out)
+    if length:
+        hours, minutes, seconds = (int(part) for part in length.groups())
+        info["duration"] = hours * 3600 + minutes * 60 + seconds
+    return info
+
+
+def cleanup(path: str) -> None:
+    parent = os.path.dirname(path)
+    if parent and os.path.basename(parent).startswith("roubo_"):
+        shutil.rmtree(parent, ignore_errors=True)
+    elif os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def caption_for(title: str, platform: str, probed: dict, note: str = "") -> str:
+    title = (title or "فيديو").strip()
+    if len(title) > 700:
+        title = title[:697] + "..."
+    bits = [platform or "فيديو"]
+    if probed.get("width") and probed.get("height"):
+        bits.append(f"{probed['width']}×{probed['height']}")
+    if probed.get("duration"):
+        total = int(probed["duration"])
+        bits.append(f"{total // 60}:{total % 60:02d}")
+    if note:
+        bits.append(note)
+    return f"{title}\n{' • '.join(bits)}"
+
+
+# --------------------------------------------------------------------------
+# The actual work
+# --------------------------------------------------------------------------
+
+
+def fetch_and_send(chat_id: int, url: str) -> None:
+    """Resolve, download and upload one video. All errors are user-visible."""
+    path = None
+    try:
+        cleaned = roubo._clean_url(url)
+    except HTTPException as exc:
+        send_message(chat_id, str(exc.detail))
+        return
+
+    try:
+        send_chat_action(chat_id)
+        info = roubo._resolve(cleaned, "1080")
+        path = roubo._download_file(cleaned, info["pick"], "1080")
+        note = ""
+
+        if os.path.getsize(path) > MAX_UPLOAD_BYTES:
+            cleanup(path)
+            path = None
+            try:
+                lower = roubo._resolve(cleaned, "720")
+                path = roubo._download_file(cleaned, lower["pick"], "720")
+                note = "نسخة 720"
+            except Exception as exc:
+                log.info("720 fallback failed: %s", exc)
+                path = None
+
+        if not path or os.path.getsize(path) > MAX_UPLOAD_BYTES:
+            send_message(chat_id, TOO_BIG.format(mb=MAX_UPLOAD_MB))
+            return
+
+        probed = probe_video(path)
+        caption = caption_for(info.get("title"), info.get("platform"), probed, note)
+        send_chat_action(chat_id)
+
+        data = {"chat_id": chat_id, "caption": caption, "supports_streaming": "true"}
+        if probed.get("width"):
+            data["width"] = str(probed["width"])
+            data["height"] = str(probed["height"])
+        if probed.get("duration"):
+            data["duration"] = str(probed["duration"])
+
+        with open(path, "rb") as handle:
+            result = tg(
+                "sendVideo",
+                data=data,
+                files={"video": ("roubo.mp4", handle, "video/mp4")},
+                timeout=300,
+            )
+        if not result.get("ok"):
+            send_message(chat_id, "حمّلت الفيديو بس مش قادر أبعته هنا. جرّب تاني بعد شوية.")
+    except HTTPException as exc:
+        send_message(chat_id, str(exc.detail))
+    except Exception as exc:
+        log.exception("fetch_and_send failed")
+        send_message(chat_id, roubo._friendly_error(exc) or FALLBACK_ERROR)
+    finally:
+        if path:
+            cleanup(path)
+
+
+def handle_update(update: dict) -> None:
+    if already_seen(update.get("update_id")):
+        return
+    message = update.get("message") or update.get("edited_message") or {}
+    chat = message.get("chat") or {}
+    chat_id = chat.get("id")
+    if chat_id is None:
+        return
+    if chat.get("type") != "private":
+        send_message(chat_id, "ابعتلي اللينك في شات خاص مع البوت.")
+        return
+    if not allowed(chat_id):
+        send_message(chat_id, NOT_ALLOWED)
+        return
+
+    text = message.get("text") or message.get("caption") or ""
+    url = first_url(text)
+    if not url:
+        send_message(chat_id, WELCOME)
+        return
+    if cooling_down(chat_id):
+        send_message(chat_id, "استنى شوية قبل ما تبعت لينك تاني.")
+        return
+
+    send_message(chat_id, WORKING)
+    fetch_and_send(chat_id, url)
+
+
+# --------------------------------------------------------------------------
+# Web service
+# --------------------------------------------------------------------------
+
+app = FastAPI(title="ROUBO Telegram bot")
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    threading.Thread(target=set_webhook, daemon=True).start()
+
+
+@app.get("/")
+def health() -> JSONResponse:
+    return JSONResponse({
+        "app": "ROUBO Telegram bot",
+        "status": "running",
+        "configured": bool(TOKEN),
+        "webhook_url": f"{PUBLIC_URL}/telegram" if PUBLIC_URL else "",
+        "max_upload_mb": MAX_UPLOAD_MB,
+        "ffmpeg": bool(roubo.FFMPEG),
+        "restricted": bool(ALLOWED_CHAT_IDS),
+    })
+
+
+@app.get("/status")
+def status() -> JSONResponse:
+    """What the deployed bot looks like from Telegram's side, without the token."""
+    if not TOKEN:
+        return JSONResponse({"configured": False, "reason": "TELEGRAM_TOKEN is not set"})
+    me = tg("getMe", timeout=30)
+    hook = tg("getWebhookInfo", timeout=30)
+    result = hook.get("result") or {}
+    return JSONResponse({
+        "configured": True,
+        "bot_username": (me.get("result") or {}).get("username"),
+        "webhook": {
+            "url": result.get("url", ""),
+            "pending_update_count": result.get("pending_update_count", 0),
+            "last_error_message": result.get("last_error_message", ""),
+        },
+    })
+
+
+@app.post("/telegram")
+async def telegram_webhook(request: Request, background: BackgroundTasks) -> JSONResponse:
+    if WEBHOOK_SECRET:
+        header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header != WEBHOOK_SECRET:
+            raise HTTPException(403, "forbidden")
+    try:
+        update = await request.json()
+    except Exception:
+        raise HTTPException(400, "bad update")
+    background.add_task(handle_update, update)
+    return JSONResponse({"ok": True})

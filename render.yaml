@@ -15,3 +15,26 @@ services:
         value: "200"
       - key: MAX_CONCURRENT_DOWNLOADS
         value: "3"
+
+  - type: web
+    name: roubo-bot
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: bot
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: TELEGRAM_MAX_UPLOAD_MB
+        value: "49"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "2"
+      - key: TELEGRAM_TOKEN
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        sync: false
+      - key: ALLOWED_CHAT_IDS
+        value: ""

@@ -1,0 +1,3 @@
+# The bot reuses the ROUBO extractor from ../backend/main.py, so it needs the
+# same pinned stack (yt-dlp with curl_cffi, imageio-ffmpeg, FastAPI, requests).
+-r ../backend/requirements.txt
