@@ -10,7 +10,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 /// عنوان السيرفر. من غير / في الآخر ومن غير /extract.
-const String kBaseUrl = "https://YOUR-SERVER-URL.onrender.com";
+const String kBaseUrl = "https://roubo-api-m6hw.onrender.com";
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
