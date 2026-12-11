@@ -46,11 +46,14 @@ jobs:
       - name: Build the release APK
         run: flutter build apk --release
 
+      - name: Name the APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/ROUBO.apk
+
       - name: Upload the APK as a build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ROUBO-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: build/app/outputs/flutter-apk/ROUBO.apk
           if-no-files-found: error
 
       - name: Publish the APK as a release asset
@@ -64,4 +67,4 @@ jobs:
 
             حمّل الملف ROUBO.apk من تحت وافتحه على الأندرويد عشان يتسطّب.
             (لو ظهرت رسالة "تثبيت التطبيقات من مصادر غير معروفة" اسمح بيها من الإعدادات.)
-          files: build/app/outputs/flutter-apk/app-release.apk
+          files: build/app/outputs/flutter-apk/ROUBO.apk
