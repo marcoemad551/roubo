@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: roubo-api
+    runtime: python
+    plan: free
+    region: frankfurt
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: MAX_FILE_MB
+        value: "200"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "3"
