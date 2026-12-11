@@ -11,11 +11,16 @@ Usage: python3 tools/apply_signing.py android/app
 import pathlib
 import sys
 
+KTS_IMPORTS = """import java.io.FileInputStream
+import java.util.Properties
+
+"""
+
 KTS_LOADER = """
-val keystoreProperties = java.util.Properties()
+val keystoreProperties = Properties()
 val keystorePropertiesFile = rootProject.file("key.properties")
 if (keystorePropertiesFile.exists()) {
-    keystorePropertiesFile.inputStream().use { keystoreProperties.load(it) }
+    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
 """
@@ -78,6 +83,11 @@ def main():
         fail("could not find the android block in %s" % path)
 
     if kind == "kts":
+        # `java.util.Properties` does not resolve inside a Gradle Kotlin script
+        # (`java` is the Java plugin extension there), so the imports have to be
+        # at the very top of the file.
+        if not src.startswith("import java.util.Properties"):
+            src = KTS_IMPORTS + src
         loader, signing = KTS_LOADER, KTS_SIGNING
         debug_refs = ('signingConfig = signingConfigs.getByName("debug")',
                       'signingConfigs.getByName("debug")')
