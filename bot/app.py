@@ -274,6 +274,7 @@ def fetch_and_send(chat_id: int, url: str) -> None:
             )
         remember({
             "at": int(time.time()),
+            "chat": chat_id,
             "platform": info.get("platform"),
             "size": os.path.getsize(path),
             "width": probed.get("width"),
