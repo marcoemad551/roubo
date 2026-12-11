@@ -4,9 +4,22 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # Only app changes rebuild the APK. Docs, backend and Render config do not
+    # touch the release asset.
+    paths:
+      - 'lib/**'
+      - 'assets/**'
+      - 'pubspec.yaml'
+      - 'AndroidManifest.xml'
+      - 'tools/**'
+      - '.github/workflows/build.yml'
 
 permissions:
   contents: write
+
+concurrency:
+  group: roubo-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -36,6 +49,30 @@ jobs:
       - name: Apply the ROUBO manifest
         run: cp AndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
+      - name: Set the version from the run number
+        run: |
+          VC=$((1000 + ${{ github.run_number }}))
+          echo "APP_VERSION_NAME=1.0.${{ github.run_number }}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_CODE=${VC}" >> "$GITHUB_ENV"
+          sed -i -E "s/^version: .*/version: 1.0.${{ github.run_number }}+${VC}/" pubspec.yaml
+          grep -E '^version:' pubspec.yaml
+
+      - name: Decode the release keystore
+        run: |
+          printf '%s' "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 --decode > android/app/roubo-release.jks
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=roubo-release.jks\n' \
+            "${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+            "${{ secrets.ANDROID_KEY_PASSWORD }}" \
+            "${{ secrets.ANDROID_KEY_ALIAS }}" > android/key.properties
+          test -s android/app/roubo-release.jks
+          echo "keystore bytes: $(stat -c%s android/app/roubo-release.jks)"
+
+      - name: Point the build at the release keystore
+        run: python3 tools/apply_signing.py android/app
+
+      - name: Show the signing config
+        run: sed -n '/signingConfigs/,/buildTypes/p' android/app/build.gradle*
+
       - name: Get packages
         run: flutter pub get
 
@@ -45,6 +82,20 @@ jobs:
 
       - name: Build the release APK
         run: flutter build apk --release
+
+      - name: Verify the signature and the package id
+        run: |
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs --verbose "$APK"
+          GOT=$("$BT/apksigner" verify --print-certs "$APK" | grep -m1 'SHA-256 digest' | awk '{print $NF}')
+          echo "signer sha256: $GOT"
+          test "$GOT" = "5204c2aa75bed3327552ff909b375eaec8f7145b93a2e8226f04fa7c35a2bce4" \
+            || { echo "APK is not signed with the ROUBO release key"; exit 1; }
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package:" || true
+          echo "expected versionCode: ${APP_VERSION_CODE} versionName: ${APP_VERSION_NAME}"
+          "$BT/aapt2" dump badging "$APK" | grep -q "versionCode='${APP_VERSION_CODE}'" \
+            || { echo "versionCode mismatch"; exit 1; }
 
       - name: Name the APK
         run: cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/ROUBO.apk
@@ -59,11 +110,14 @@ jobs:
       - name: Publish the APK as a release asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: ROUBO 1.0.0
+          tag_name: v${{ env.APP_VERSION_NAME }}
+          name: ROUBO ${{ env.APP_VERSION_NAME }}
           make_latest: true
           body: |
             تطبيق ROUBO لتحميل فيديوهات تيك توك وانستجرام بالجودة الأصلية.
+
+            الإصدار ${{ env.APP_VERSION_NAME }} (build ${{ env.APP_VERSION_CODE }})، متوقّع على مفتاح الإصدار الرسمي،
+            فالتحديثات الجاية بتتسطّب فوق بعضها من غير ما تتمسح بياناتك.
 
             حمّل الملف ROUBO.apk من تحت وافتحه على الأندرويد عشان يتسطّب.
             (لو ظهرت رسالة "تثبيت التطبيقات من مصادر غير معروفة" اسمح بيها من الإعدادات.)
