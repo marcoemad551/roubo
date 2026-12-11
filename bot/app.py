@@ -72,6 +72,16 @@ TOO_BIG = (
     "جرّب فيديو أقصر أو من حساب تاني."
 )
 NOT_ALLOWED = "معلش، البوت ده مش متاح لك."
+# The extractor lumps every "there is no video here" case into one line. In the
+# bot the realistic causes are worth naming, because the fix differs for each.
+NO_VIDEO_HINT = "الحساب خاص"
+NO_VIDEO = (
+    "مقدرتش ألاقي فيديو في اللينك ده. أشهر الأسباب:\n"
+    "• بوست صور: تيك توك وانستجرام فيهم بوستات صور مش فيديو، ودي مش هتتسدّد كفيديو.\n"
+    "• الفيديو اتحذف أو الحساب بقى خاص.\n"
+    "• الحساب محتاج تسجيل دخول (انستجرام بيعمل كده مع الحسابات الخاصة).\n"
+    "جرّب لينك فيديو تاني."
+)
 FALLBACK_ERROR = "مش قادر أجيب الفيديو ده. جرّب لينك تاني أو حاول بعد شوية."
 
 
@@ -292,7 +302,8 @@ def fetch_and_send(chat_id: int, url: str) -> None:
     except HTTPException as exc:
         remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
                   "stage": "fetch", "sent": False, "error": str(exc.detail)[:200]})
-        send_message(chat_id, str(exc.detail))
+        detail = str(exc.detail)
+        send_message(chat_id, NO_VIDEO if NO_VIDEO_HINT in detail else detail)
     except Exception as exc:
         log.exception("fetch_and_send failed")
         remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
