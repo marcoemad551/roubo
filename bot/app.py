@@ -230,6 +230,8 @@ def fetch_and_send(chat_id: int, url: str) -> None:
     try:
         cleaned = roubo._clean_url(url)
     except HTTPException as exc:
+        remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
+                  "stage": "clean_url", "sent": False, "error": str(exc.detail)[:200]})
         send_message(chat_id, str(exc.detail))
         return
 
@@ -251,6 +253,8 @@ def fetch_and_send(chat_id: int, url: str) -> None:
                 path = None
 
         if not path or os.path.getsize(path) > MAX_UPLOAD_BYTES:
+            remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
+                      "stage": "too_big", "sent": False})
             send_message(chat_id, TOO_BIG.format(mb=MAX_UPLOAD_MB))
             return
 
@@ -285,9 +289,14 @@ def fetch_and_send(chat_id: int, url: str) -> None:
         if not result.get("ok"):
             send_message(chat_id, "حمّلت الفيديو بس مش قادر أبعته هنا. جرّب تاني بعد شوية.")
     except HTTPException as exc:
+        remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
+                  "stage": "fetch", "sent": False, "error": str(exc.detail)[:200]})
         send_message(chat_id, str(exc.detail))
     except Exception as exc:
         log.exception("fetch_and_send failed")
+        remember({"at": int(time.time()), "chat": chat_id, "url": url[:300],
+                  "stage": "crash", "sent": False,
+                  "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
         send_message(chat_id, roubo._friendly_error(exc) or FALLBACK_ERROR)
     finally:
         if path:
@@ -311,6 +320,12 @@ def handle_update(update: dict) -> None:
 
     text = message.get("text") or message.get("caption") or ""
     url = first_url(text)
+    remember({
+        "at": int(time.time()),
+        "chat": chat_id,
+        "kind": "link" if url else "text",
+        "url": (url or "")[:300],
+    })
     if not url:
         send_message(chat_id, WELCOME)
         return
