@@ -1,0 +1,77 @@
+name: Keep the downloader current
+
+# yt-dlp is the part that breaks over time: sites change, yt-dlp catches up.
+# This bumps the pin in backend/requirements.txt when a newer release exists and
+# asks Render to redeploy both services, so the app and the bot keep working
+# without anyone reinstalling anything or redeploying by hand.
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ytdlp-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare the pinned yt-dlp with the latest release
+        id: check
+        run: |
+          set -eu
+          PINNED=$(grep -oE 'yt-dlp\[[^]]*\]==[0-9][0-9.]*' backend/requirements.txt | head -1 | sed 's/.*==//')
+          LATEST=$(curl -fsS https://pypi.org/pypi/yt-dlp/json | jq -r '.info.version')
+          echo "pinned=${PINNED:-none} latest=${LATEST}"
+          if [ -z "${PINNED}" ] || [ -z "${LATEST}" ]; then
+            echo "could not read one of the versions, leaving things alone"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NEWEST=$(printf '%s\n%s\n' "$PINNED" "$LATEST" | sort -V | tail -1)
+          if [ "$NEWEST" = "$PINNED" ]; then
+            echo "already on the newest release"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Bump the pin
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          set -eu
+          sed -i -E "s/(yt-dlp\[[^]]*\]==)[0-9][0-9.]*/\1${{ steps.check.outputs.latest }}/" backend/requirements.txt
+          grep -E '^yt-dlp' backend/requirements.txt
+          git config user.name "ROUBO build agent"
+          git config user.email "marcoemad551@gmail.com"
+          git add backend/requirements.txt
+          git commit -m "yt-dlp ${{ steps.check.outputs.latest }}"
+          git push
+
+      - name: Redeploy the API and the bot
+        if: steps.check.outputs.changed == 'true'
+        env:
+          API_HOOK: ${{ secrets.RENDER_API_DEPLOY_HOOK }}
+          BOT_HOOK: ${{ secrets.RENDER_BOT_DEPLOY_HOOK }}
+        run: |
+          set -u
+          for hook in "$API_HOOK" "$BOT_HOOK"; do
+            if [ -z "$hook" ]; then
+              echo "no deploy hook configured for one service, skipped"
+              continue
+            fi
+            if curl -fsS -X POST "$hook" -o /dev/null; then
+              echo "deploy triggered"
+            else
+              echo "deploy trigger failed"
+              exit 1
+            fi
+          done

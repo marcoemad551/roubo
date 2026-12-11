@@ -126,6 +126,8 @@ def set_webhook() -> None:
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 _COOLDOWN: dict = {}
 _COOLDOWN_LOCK = threading.Lock()
+_RECENT: list = []
+_RECENT_LOCK = threading.Lock()
 _SEEN: "OrderedDict[int, float]" = OrderedDict()
 _SEEN_LOCK = threading.Lock()
 
@@ -160,6 +162,13 @@ def already_seen(update_id: Optional[int]) -> bool:
         while len(_SEEN) > 500:
             _SEEN.popitem(last=False)
     return False
+
+
+def remember(entry: dict) -> None:
+    """Keep the last few handled links so a delivery can be checked from outside."""
+    with _RECENT_LOCK:
+        _RECENT.append(entry)
+        del _RECENT[:-20]
 
 
 def probe_video(path: str) -> dict:
@@ -263,6 +272,15 @@ def fetch_and_send(chat_id: int, url: str) -> None:
                 files={"video": ("roubo.mp4", handle, "video/mp4")},
                 timeout=300,
             )
+        remember({
+            "at": int(time.time()),
+            "platform": info.get("platform"),
+            "size": os.path.getsize(path),
+            "width": probed.get("width"),
+            "height": probed.get("height"),
+            "sent": bool(result.get("ok")),
+            "error": "" if result.get("ok") else str(result.get("description", ""))[:120],
+        })
         if not result.get("ok"):
             send_message(chat_id, "حمّلت الفيديو بس مش قادر أبعته هنا. جرّب تاني بعد شوية.")
     except HTTPException as exc:
@@ -345,6 +363,59 @@ def status() -> JSONResponse:
             "last_error_message": result.get("last_error_message", ""),
         },
     })
+
+
+def _guard(request: Request) -> None:
+    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != WEBHOOK_SECRET:
+        raise HTTPException(403, "forbidden")
+
+
+@app.get("/stats")
+def stats(request: Request) -> JSONResponse:
+    """What the bot actually did, for checking a real delivery from outside."""
+    _guard(request)
+    with _RECENT_LOCK:
+        recent = list(_RECENT)
+    return JSONResponse({
+        "configured": bool(TOKEN),
+        "sent": sum(1 for item in recent if item.get("sent")),
+        "failed": sum(1 for item in recent if not item.get("sent")),
+        "recent": recent[-10:],
+    })
+
+
+@app.post("/selftest")
+async def selftest(request: Request) -> JSONResponse:
+    """Resolve, download and probe one link on this server, without sending it.
+
+    Used to check that the deployed server can still fetch a platform's links;
+    it never talks to Telegram and never touches a chat.
+    """
+    _guard(request)
+    payload = await request.json()
+    url = payload.get("url") or ""
+    quality = str(payload.get("quality") or BEST_QUALITY)
+    try:
+        cleaned = roubo._clean_url(url)
+        info = roubo._resolve(cleaned, quality)
+        path = roubo._download_file(cleaned, info["pick"], quality)
+    except HTTPException as exc:
+        return JSONResponse({"ok": False, "error": str(exc.detail)}, status_code=200)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": roubo._friendly_error(exc)}, status_code=200)
+    try:
+        probed = probe_video(path)
+        return JSONResponse({
+            "ok": True,
+            "platform": info.get("platform"),
+            "title": (info.get("title") or "")[:80],
+            "bytes": os.path.getsize(path),
+            "width": probed.get("width"),
+            "height": probed.get("height"),
+            "duration": probed.get("duration"),
+        })
+    finally:
+        cleanup(path)
 
 
 @app.post("/telegram")
