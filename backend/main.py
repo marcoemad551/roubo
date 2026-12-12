@@ -354,80 +354,113 @@ def _is_region_block(exc: Exception) -> bool:
     return "10231" in text or "cross_border" in text
 
 
-def _region_fallback_request(url: str):
-    """Ask the fallback endpoint for a play address. Returns (payload, diag).
+def _impersonated_get():
+    try:
+        from curl_cffi import requests as browser_requests
+    except Exception:
+        return None
 
-    Datacenter IPs get edge-protected by plain HTTP clients, so a browser
-    fingerprint is tried first and plain requests kept as the second attempt.
-    """
-    diag: dict = {}
-    params = {"url": url, "hd": 1}
+    def getter(url, params=None, headers=None, timeout=20):
+        return browser_requests.get(url, params=params, headers=headers,
+                                    impersonate="chrome", timeout=timeout)
+    return getter
+
+
+_IMPERSONATED = None
+
+
+def _impersonated_get_cached():
+    global _IMPERSONATED
+    if _IMPERSONATED is None:
+        _IMPERSONATED = _impersonated_get() or False
+    return _IMPERSONATED or None
+
+
+def _http_json(url: str, params: Optional[dict] = None, timeout: int = 20):
+    """GET a URL as JSON with a browser fingerprint first, plain requests second."""
+    diag = {}
     headers = {
         "User-Agent": UA,
         "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.tikwm.com/",
+        "Accept-Language": "en-US,en;q=0.9",
     }
-    try:
-        from curl_cffi import requests as browser_requests
-        response = browser_requests.get(
-            REGION_FALLBACK_API, params=params, headers=headers,
-            impersonate="chrome", timeout=REGION_FALLBACK_TIMEOUT,
-        )
-        diag["impersonated"] = response.status_code
-        return response.json(), diag
-    except Exception as exc:
-        diag["impersonated_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
-    try:
-        response = requests.get(
-            REGION_FALLBACK_API, params=params, headers=headers,
-            timeout=REGION_FALLBACK_TIMEOUT,
-        )
-        diag["plain"] = response.status_code
-        return response.json(), diag
-    except Exception as exc:
-        diag["plain_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    for label, getter in (("impersonated", _impersonated_get_cached()), ("plain", requests.get)):
+        if getter is None:
+            continue
+        try:
+            response = getter(url, params=params, headers=headers, timeout=timeout)
+            diag[label] = response.status_code
+            return response.json(), diag
+        except Exception as exc:
+            diag[f"{label}_error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
     return None, diag
+
+
+def _fallback_pick(play_url: str, title, duration, cover, filesize) -> dict:
+    return {
+        "mode": "direct_url",
+        "url": play_url,
+        "headers": {"User-Agent": UA, "Referer": "https://www.tiktok.com/"},
+        "format_id": "region-fallback",
+        "ext": "mp4",
+        "short_side": None,
+        "filesize": filesize,
+        "title": title or "ROUBO_Video",
+        "duration": duration or 0,
+        "thumbnail": cover or "",
+        "platform": "TikTok",
+        "region_fallback": True,
+    }
+
+
+def _candidate_tikwm(url: str):
+    payload, diag = _http_json(REGION_FALLBACK_API, {"url": url, "hd": 1},
+                               REGION_FALLBACK_TIMEOUT)
+    if not payload or payload.get("code") not in (0, "0", None):
+        return None, diag
+    data = payload.get("data") or {}
+    play = data.get("hdplay") or data.get("play")
+    if not play:
+        return None, diag
+    if play.startswith("/"):
+        play = "https://www.tikwm.com" + play
+    return _fallback_pick(play, data.get("title"), data.get("duration"),
+                          data.get("cover"), data.get("hd_size") or data.get("size")), diag
+
+
+def _candidate_tikmate(url: str):
+    payload, diag = _http_json("https://api.tikmate.app/api/lookup", {"url": url}, 20)
+    if not payload or not payload.get("success"):
+        return None, diag
+    token, ident = payload.get("token"), payload.get("id")
+    if not token or not ident:
+        return None, diag
+    return _fallback_pick(f"https://tikmate.app/download/{token}/{ident}.mp4",
+                          None, None, None, None), diag
+
+
+REGION_FALLBACK_CANDIDATES = (
+    ("tikwm", _candidate_tikwm),
+    ("tikmate", _candidate_tikmate),
+)
 
 
 def _region_fallback(url: str, diag_out: Optional[dict] = None) -> Optional[dict]:
     """Last resort for a post TikTok will not serve to this region.
 
-    Returns a pick in the shape the downloader understands, or None. The file it
-    points at is the platform's own no-watermark mp4 with audio; resolution is
-    whatever that endpoint exposes, which can be lower than the post's maximum.
+    Walks the candidate endpoints in order and returns the first pick that comes
+    back with a play address. The file is the platform's own no-watermark mp4
+    with audio; its resolution can be lower than the post's maximum.
     """
     if not REGION_FALLBACK:
         return None
-    payload, diag = _region_fallback_request(url)
-    if diag_out is not None:
-        diag_out.update(diag)
-    if not payload:
-        return None
-    if payload.get("code") not in (0, "0", None):
+    for name, candidate in REGION_FALLBACK_CANDIDATES:
+        pick, diag = candidate(url)
         if diag_out is not None:
-            diag_out["api_code"] = payload.get("code")
-            diag_out["api_msg"] = str(payload.get("msg"))[:80]
-        return None
-    data = payload.get("data") or {}
-    play = data.get("hdplay") or data.get("play")
-    if not play:
-        return None
-    if play.startswith("/"):
-        play = "https://www.tikwm.com" + play
-    return {
-        "mode": "direct_url",
-        "url": play,
-        "headers": {"User-Agent": UA, "Referer": "https://www.tiktok.com/"},
-        "format_id": "region-fallback",
-        "ext": "mp4",
-        "short_side": None,
-        "filesize": data.get("hd_size") or data.get("size"),
-        "title": data.get("title") or "ROUBO_Video",
-        "duration": data.get("duration") or 0,
-        "thumbnail": data.get("cover") or "",
-        "platform": "TikTok",
-        "region_fallback": True,
-    }
+            diag_out[name] = diag
+        if pick:
+            return pick
+    return None
 
 
 def _resolve(url: str, quality: str) -> dict:
