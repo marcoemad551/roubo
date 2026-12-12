@@ -377,6 +377,13 @@ def _resolve(url: str, quality: str) -> dict:
 # --------------------------------------------------------------------------
 
 _ERROR_HINTS = (
+    # TikTok answers 10231 / cross_border_violation when a post is not served to
+    # the region this server runs in. That is not a private or deleted post, and
+    # saying so sent people looking for the wrong fix.
+    (("cross_border", "not available in your region", "unavailable in your region",
+      "status code 10231"),
+     "تيك توك رافض يفتح الفيديو ده من سيرفراتنا (كود 10231). غالبًا الفيديو متاح في بلد "
+     "معينة بس أو محتاج اشتراك في حساب صاحب الفيديو، ومش عيب في اللينك. جرّب فيديو تاني."),
     (("ip address is blocked", "blocked from accessing"),
      "الموقع رافض يفتح الفيديو من سيرفرنا دلوقتي. جرب فيديو تاني أو حاول بعد شوية."),
     (("login required", "requires authentication", "rate-limit", "rate limit",
