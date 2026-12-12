@@ -354,7 +354,42 @@ def _is_region_block(exc: Exception) -> bool:
     return "10231" in text or "cross_border" in text
 
 
-def _region_fallback(url: str) -> Optional[dict]:
+def _region_fallback_request(url: str):
+    """Ask the fallback endpoint for a play address. Returns (payload, diag).
+
+    Datacenter IPs get edge-protected by plain HTTP clients, so a browser
+    fingerprint is tried first and plain requests kept as the second attempt.
+    """
+    diag: dict = {}
+    params = {"url": url, "hd": 1}
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.tikwm.com/",
+    }
+    try:
+        from curl_cffi import requests as browser_requests
+        response = browser_requests.get(
+            REGION_FALLBACK_API, params=params, headers=headers,
+            impersonate="chrome", timeout=REGION_FALLBACK_TIMEOUT,
+        )
+        diag["impersonated"] = response.status_code
+        return response.json(), diag
+    except Exception as exc:
+        diag["impersonated_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    try:
+        response = requests.get(
+            REGION_FALLBACK_API, params=params, headers=headers,
+            timeout=REGION_FALLBACK_TIMEOUT,
+        )
+        diag["plain"] = response.status_code
+        return response.json(), diag
+    except Exception as exc:
+        diag["plain_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+    return None, diag
+
+
+def _region_fallback(url: str, diag_out: Optional[dict] = None) -> Optional[dict]:
     """Last resort for a post TikTok will not serve to this region.
 
     Returns a pick in the shape the downloader understands, or None. The file it
@@ -363,17 +398,15 @@ def _region_fallback(url: str) -> Optional[dict]:
     """
     if not REGION_FALLBACK:
         return None
-    try:
-        response = requests.get(
-            REGION_FALLBACK_API,
-            params={"url": url, "hd": 1},
-            headers={"User-Agent": UA, "Accept": "application/json"},
-            timeout=REGION_FALLBACK_TIMEOUT,
-        )
-        payload = response.json()
-    except Exception:
+    payload, diag = _region_fallback_request(url)
+    if diag_out is not None:
+        diag_out.update(diag)
+    if not payload:
         return None
     if payload.get("code") not in (0, "0", None):
+        if diag_out is not None:
+            diag_out["api_code"] = payload.get("code")
+            diag_out["api_msg"] = str(payload.get("msg"))[:80]
         return None
     data = payload.get("data") or {}
     play = data.get("hdplay") or data.get("play")

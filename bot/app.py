@@ -529,6 +529,16 @@ async def selftest(request: Request) -> JSONResponse:
         cleanup(path)
 
 
+@app.get("/diag")
+def diag(request: Request, url: str) -> JSONResponse:
+    """Why the region fallback did or did not work for one link."""
+    _guard(request)
+    info: dict = {}
+    pick = roubo._region_fallback(url, info)
+    return JSONResponse({"fallback_ok": bool(pick), "diag": info,
+                         "play_host": (pick or {}).get("url", "").split("/")[2] if pick else ""})
+
+
 @app.post("/telegram")
 async def telegram_webhook(request: Request, background: BackgroundTasks) -> JSONResponse:
     if not WEBHOOK_SECRET:
