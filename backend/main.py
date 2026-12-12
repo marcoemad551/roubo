@@ -22,6 +22,7 @@ Design notes
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -31,7 +32,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 import yt_dlp
@@ -57,7 +58,10 @@ CACHE_TTL = 600
 # those, so it is used only in that case, never for a normal link.
 REGION_FALLBACK = os.environ.get("REGION_FALLBACK", "1").lower() not in ("0", "false", "no", "off")
 REGION_FALLBACK_API = os.environ.get("REGION_FALLBACK_API", "https://www.tikwm.com/api/")
-REGION_FALLBACK_TIMEOUT = int(os.environ.get("REGION_FALLBACK_TIMEOUT", "20"))                                                  # 10 minutes
+REGION_FALLBACK_TIMEOUT = int(os.environ.get("REGION_FALLBACK_TIMEOUT", "20"))
+# Some metadata endpoints answer 403 to this server's address range, so the same
+# request can go out through a free text proxy that fetches it from elsewhere.
+REGION_FALLBACK_PROXY = os.environ.get("REGION_FALLBACK_PROXY", "https://r.jina.ai/")                                                  # 10 minutes
 
 ALLOWED_QUALITIES = {"720", "1080"}
 
@@ -396,6 +400,52 @@ def _http_json(url: str, params: Optional[dict] = None, timeout: int = 20):
     return None, diag
 
 
+def _json_from_text(text: str):
+    """Pull the first JSON object out of a text or markdown response."""
+    start = (text or "").find("{")
+    if start < 0:
+        return None
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(text[start:])
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def _http_text_json(url: str, timeout: int = 40):
+    diag = {}
+    headers = {"User-Agent": UA, "Accept": "text/plain, application/json, */*"}
+    for label, getter in (("impersonated", _impersonated_get_cached()), ("plain", requests.get)):
+        if getter is None:
+            continue
+        try:
+            response = getter(url, headers=headers, timeout=timeout)
+            diag[label] = response.status_code
+            return _json_from_text(response.text or ""), diag
+        except Exception as exc:
+            diag[f"{label}_error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+    return None, diag
+
+
+def _pick_from_tikwm_payload(payload: dict):
+    if not payload or payload.get("code") not in (0, "0", None):
+        return None
+    data = payload.get("data") or {}
+    play = data.get("hdplay") or data.get("play")
+    if not play:
+        return None
+    if play.startswith("/"):
+        play = "https://www.tikwm.com" + play
+    return _fallback_pick(play, data.get("title"), data.get("duration"),
+                          data.get("cover"), data.get("hd_size") or data.get("size"))
+
+
+def _candidate_tikwm_proxied(url: str):
+    target = f"{REGION_FALLBACK_API}?url={quote(url, safe='')}&hd=1"
+    payload, diag = _http_text_json(REGION_FALLBACK_PROXY + target, 50)
+    return _pick_from_tikwm_payload(payload), diag
+
+
 def _fallback_pick(play_url: str, title, duration, cover, filesize) -> dict:
     return {
         "mode": "direct_url",
@@ -416,16 +466,7 @@ def _fallback_pick(play_url: str, title, duration, cover, filesize) -> dict:
 def _candidate_tikwm(url: str):
     payload, diag = _http_json(REGION_FALLBACK_API, {"url": url, "hd": 1},
                                REGION_FALLBACK_TIMEOUT)
-    if not payload or payload.get("code") not in (0, "0", None):
-        return None, diag
-    data = payload.get("data") or {}
-    play = data.get("hdplay") or data.get("play")
-    if not play:
-        return None, diag
-    if play.startswith("/"):
-        play = "https://www.tikwm.com" + play
-    return _fallback_pick(play, data.get("title"), data.get("duration"),
-                          data.get("cover"), data.get("hd_size") or data.get("size")), diag
+    return _pick_from_tikwm_payload(payload), diag
 
 
 def _candidate_tikmate(url: str):
@@ -441,6 +482,7 @@ def _candidate_tikmate(url: str):
 
 REGION_FALLBACK_CANDIDATES = (
     ("tikwm", _candidate_tikwm),
+    ("tikwm_proxied", _candidate_tikwm_proxied),
     ("tikmate", _candidate_tikmate),
 )
 
