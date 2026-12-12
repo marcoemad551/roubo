@@ -19,9 +19,11 @@ Configuration (environment):
   ALLOWED_CHAT_IDS          optional comma-separated chat ids. Empty = anyone.
 """
 
+import hashlib
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -56,6 +58,11 @@ ALLOWED_CHAT_IDS = {
     if part.strip().lstrip("-").isdigit()
 }
 COOLDOWN_SECONDS = int(os.environ.get("CHAT_COOLDOWN_SECONDS", "10"))
+# One-time pairing code. With it set, the bot serves only the chat that paired
+# and refuses everyone else, because the username is public and whoever writes
+# first must not become the owner.
+PAIR_CODE = os.environ.get("PAIR_CODE", "").strip()
+STATS_RETENTION_SECONDS = int(os.environ.get("STATS_RETENTION_SECONDS", "1800"))
 # The extractor clamps a quality request to a maximum short side, so a number
 # higher than any real video means "whatever the post actually has". Nothing is
 # re-encoded and nothing is branded: the file goes out as the platform serves it.
@@ -72,6 +79,9 @@ TOO_BIG = (
     "جرّب فيديو أقصر أو من حساب تاني."
 )
 NOT_ALLOWED = "معلش، البوت ده مش متاح لك."
+NEED_CODE = "البوت ده خاص. لو هو بتاعك، ابعت /start ومعاه كود التفعيل في نفس الرسالة."
+PAIRED_OK = "تمام، اتفعّل على الشات ده. ابعت لينك فيديو من تيك توك أو انستجرام."
+BAD_CODE = "الكود مش مظبوط. اتأكد منه وابعته تاني مع /start."
 # The extractor lumps every "there is no video here" case into one line. In the
 # bot the realistic causes are worth naming, because the fix differs for each.
 NO_VIDEO_HINT = "الحساب خاص"
@@ -137,6 +147,9 @@ def set_webhook() -> None:
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 _COOLDOWN: dict = {}
 _COOLDOWN_LOCK = threading.Lock()
+_PAIRED: set = set()
+_PAIRED_LOCK = threading.Lock()
+_PAIR_USED = threading.Event()
 _RECENT: list = []
 _RECENT_LOCK = threading.Lock()
 _SEEN: "OrderedDict[int, float]" = OrderedDict()
@@ -148,8 +161,45 @@ def first_url(text: str) -> Optional[str]:
     return match.group(0).rstrip(").,;!") if match else None
 
 
+def paired(chat_id: int) -> bool:
+    with _PAIRED_LOCK:
+        return chat_id in _PAIRED
+
+
 def allowed(chat_id: int) -> bool:
-    return not ALLOWED_CHAT_IDS or chat_id in ALLOWED_CHAT_IDS
+    """Who the bot serves.
+
+    ALLOWED_CHAT_IDS wins when set. Otherwise, if a pairing code is configured,
+    only a chat that paired is served, so an unpaired stranger is refused.
+    Nothing configured at all is the only open case.
+    """
+    if ALLOWED_CHAT_IDS:
+        return chat_id in ALLOWED_CHAT_IDS or paired(chat_id)
+    if PAIR_CODE:
+        return paired(chat_id)
+    return True
+
+
+def try_pair(chat_id: int, text: str) -> bool:
+    """Pair this chat when the one-time code in a /start message matches."""
+    if not PAIR_CODE:
+        return False
+    stripped = (text or "").strip()
+    if not stripped.lower().startswith("/start"):
+        return False
+    code = stripped[len("/start"):].strip()
+    if code.startswith("-"):
+        code = code[1:].strip()
+    if not code:
+        return False
+    if _PAIR_USED.is_set() and not paired(chat_id):
+        return False
+    if not secrets.compare_digest(code, PAIR_CODE):
+        return False
+    with _PAIRED_LOCK:
+        _PAIRED.add(chat_id)
+    _PAIR_USED.set()
+    return True
 
 
 def cooling_down(chat_id: int) -> bool:
@@ -175,10 +225,24 @@ def already_seen(update_id: Optional[int]) -> bool:
     return False
 
 
+def url_hash(url: str) -> str:
+    """A short fingerprint instead of the link itself, query string included."""
+    return hashlib.sha256((url or "").encode("utf-8")).hexdigest()[:10]
+
+
 def remember(entry: dict) -> None:
     """Keep the last few handled links so a delivery can be checked from outside."""
+    entry = dict(entry)
+    incoming = entry.pop("url", "")
+    if incoming:
+        entry["url_hash"] = url_hash(incoming)
+    if entry.get("error"):
+        entry["error"] = re.sub(r"https?://\S+", "<url>", str(entry["error"]))[:120]
     with _RECENT_LOCK:
         _RECENT.append(entry)
+        cutoff = time.time() - STATS_RETENTION_SECONDS
+        while _RECENT and _RECENT[0].get("at", 0) < cutoff:
+            _RECENT.pop(0)
         del _RECENT[:-20]
 
 
@@ -326,17 +390,24 @@ def handle_update(update: dict) -> None:
     if chat.get("type") != "private":
         send_message(chat_id, "ابعتلي اللينك في شات خاص مع البوت.")
         return
+    text = message.get("text") or message.get("caption") or ""
+
     if not allowed(chat_id):
-        send_message(chat_id, NOT_ALLOWED)
+        if try_pair(chat_id, text):
+            remember({"at": int(time.time()), "chat": chat_id, "kind": "paired"})
+            send_message(chat_id, PAIRED_OK)
+            return
+        remember({"at": int(time.time()), "chat": chat_id,
+                  "kind": "refused", "stage": "not_allowed"})
+        send_message(chat_id, NEED_CODE if PAIR_CODE else NOT_ALLOWED)
         return
 
-    text = message.get("text") or message.get("caption") or ""
     url = first_url(text)
     remember({
         "at": int(time.time()),
         "chat": chat_id,
         "kind": "link" if url else "text",
-        "url": (url or "")[:300],
+        "url": url or "",
     })
     if not url:
         send_message(chat_id, WELCOME)
@@ -395,7 +466,12 @@ def status() -> JSONResponse:
 
 
 def _guard(request: Request) -> None:
-    if WEBHOOK_SECRET and request.headers.get("X-Telegram-Bot-Api-Secret-Token", "") != WEBHOOK_SECRET:
+    """Diagnostics fail closed: no configured secret means no access at all."""
+    if not WEBHOOK_SECRET:
+        log.warning("refusing diagnostics: TELEGRAM_WEBHOOK_SECRET is not set")
+        raise HTTPException(503, "diagnostics disabled")
+    header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not secrets.compare_digest(header, WEBHOOK_SECRET):
         raise HTTPException(403, "forbidden")
 
 
@@ -403,11 +479,14 @@ def _guard(request: Request) -> None:
 def stats(request: Request) -> JSONResponse:
     """What the bot actually did, for checking a real delivery from outside."""
     _guard(request)
+    cutoff = time.time() - STATS_RETENTION_SECONDS
     with _RECENT_LOCK:
-        recent = list(_RECENT)
+        recent = [item for item in _RECENT if item.get("at", 0) >= cutoff]
     return JSONResponse({
         "version": VERSION,
         "configured": bool(TOKEN),
+        "retention_seconds": STATS_RETENTION_SECONDS,
+        "paired": len(_PAIRED),
         "sent": sum(1 for item in recent if item.get("sent")),
         "failed": sum(1 for item in recent if not item.get("sent")),
         "recent": recent[-10:],
@@ -450,10 +529,12 @@ async def selftest(request: Request) -> JSONResponse:
 
 @app.post("/telegram")
 async def telegram_webhook(request: Request, background: BackgroundTasks) -> JSONResponse:
-    if WEBHOOK_SECRET:
-        header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-        if header != WEBHOOK_SECRET:
-            raise HTTPException(403, "forbidden")
+    if not WEBHOOK_SECRET:
+        log.warning("refusing webhook: TELEGRAM_WEBHOOK_SECRET is not set")
+        raise HTTPException(503, "webhook secret not configured")
+    header = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if not secrets.compare_digest(header, WEBHOOK_SECRET):
+        raise HTTPException(403, "forbidden")
     try:
         update = await request.json()
     except Exception:
