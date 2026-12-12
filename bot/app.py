@@ -529,6 +529,33 @@ async def selftest(request: Request) -> JSONResponse:
         cleanup(path)
 
 
+@app.get("/probe")
+def probe(request: Request, url: str) -> JSONResponse:
+    """Fetch one URL from this server and report what came back.
+
+    Used while hunting for a free endpoint that this server's IP can reach;
+    it returns a short head of the body, never a full response.
+    """
+    _guard(request)
+    getter = roubo._impersonated_get_cached()
+    result = {"url": url}
+    for label, fn in (("impersonated", getter), ("plain", roubo.requests.get)):
+        if fn is None:
+            continue
+        try:
+            response = fn(url, headers={"User-Agent": roubo.UA,
+                                        "Accept": "application/json, text/plain, */*"},
+                          timeout=20)
+            body = response.text or ""
+            result[label] = {"status": response.status_code,
+                             "bytes": len(body),
+                             "head": body[:240]}
+            break
+        except Exception as exc:
+            result[label] = {"error": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    return JSONResponse(result)
+
+
 @app.get("/diag")
 def diag(request: Request, url: str) -> JSONResponse:
     """Why the region fallback did or did not work for one link."""
