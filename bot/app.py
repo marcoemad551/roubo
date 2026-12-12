@@ -334,6 +334,8 @@ def fetch_and_send(chat_id: int, url: str) -> None:
             return
 
         probed = probe_video(path)
+        if (info.get("pick") or {}).get("region_fallback"):
+            note = "نسخة بديلة، الموقع رافض النسخة الأصلية من السيرفر"
         caption = caption_for(info.get("title"), info.get("platform"), probed, note)
         send_chat_action(chat_id)
 

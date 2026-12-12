@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+import requests
 import yt_dlp
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -49,7 +50,14 @@ MAX_BYTES = MAX_FILE_MB * 1024 * 1024
 
 EXTRACT_TIMEOUT = int(os.environ.get("EXTRACT_TIMEOUT", "45"))   # seconds
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "180"))  # seconds
-CACHE_TTL = 600                                                  # 10 minutes
+CACHE_TTL = 600
+
+# TikTok refuses some posts to the region this server runs in (status 10231,
+# cross_border_violation). A public no-key metadata endpoint still answers for
+# those, so it is used only in that case, never for a normal link.
+REGION_FALLBACK = os.environ.get("REGION_FALLBACK", "1").lower() not in ("0", "false", "no", "off")
+REGION_FALLBACK_API = os.environ.get("REGION_FALLBACK_API", "https://www.tikwm.com/api/")
+REGION_FALLBACK_TIMEOUT = int(os.environ.get("REGION_FALLBACK_TIMEOUT", "20"))                                                  # 10 minutes
 
 ALLOWED_QUALITIES = {"720", "1080"}
 
@@ -341,6 +349,54 @@ def _platform_name(info: dict) -> str:
     return key or "Social"
 
 
+def _is_region_block(exc: Exception) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return "10231" in text or "cross_border" in text
+
+
+def _region_fallback(url: str) -> Optional[dict]:
+    """Last resort for a post TikTok will not serve to this region.
+
+    Returns a pick in the shape the downloader understands, or None. The file it
+    points at is the platform's own no-watermark mp4 with audio; resolution is
+    whatever that endpoint exposes, which can be lower than the post's maximum.
+    """
+    if not REGION_FALLBACK:
+        return None
+    try:
+        response = requests.get(
+            REGION_FALLBACK_API,
+            params={"url": url, "hd": 1},
+            headers={"User-Agent": UA, "Accept": "application/json"},
+            timeout=REGION_FALLBACK_TIMEOUT,
+        )
+        payload = response.json()
+    except Exception:
+        return None
+    if payload.get("code") not in (0, "0", None):
+        return None
+    data = payload.get("data") or {}
+    play = data.get("hdplay") or data.get("play")
+    if not play:
+        return None
+    if play.startswith("/"):
+        play = "https://www.tikwm.com" + play
+    return {
+        "mode": "direct_url",
+        "url": play,
+        "headers": {"User-Agent": UA, "Referer": "https://www.tiktok.com/"},
+        "format_id": "region-fallback",
+        "ext": "mp4",
+        "short_side": None,
+        "filesize": data.get("hd_size") or data.get("size"),
+        "title": data.get("title") or "ROUBO_Video",
+        "duration": data.get("duration") or 0,
+        "thumbnail": data.get("cover") or "",
+        "platform": "TikTok",
+        "region_fallback": True,
+    }
+
+
 def _resolve(url: str, quality: str) -> dict:
     """Extract + pick a format. Result is cached for a few minutes."""
     cache_key = (url, quality)
@@ -350,7 +406,28 @@ def _resolve(url: str, quality: str) -> dict:
         if hit and now - hit[0] < CACHE_TTL:
             return hit[1]
 
-    info = _with_timeout(_extract_info, EXTRACT_TIMEOUT, url)
+    try:
+        info = _with_timeout(_extract_info, EXTRACT_TIMEOUT, url)
+    except Exception as exc:
+        fallback = _region_fallback(url) if _is_region_block(exc) else None
+        if not fallback:
+            raise
+        payload = {
+            "source_url": url,
+            "quality": quality,
+            "title": fallback["title"],
+            "thumbnail": fallback["thumbnail"],
+            "duration": fallback["duration"],
+            "platform": fallback["platform"],
+            "short_side": fallback["short_side"],
+            "filesize": fallback["filesize"],
+            "pick": fallback,
+        }
+        with _CACHE_LOCK:
+            if len(_CACHE) > 200:
+                _CACHE.clear()
+            _CACHE[cache_key] = (now, payload)
+        return payload
     picked = _pick_formats(info, quality)
 
     payload = {
@@ -423,6 +500,28 @@ def _as_http_error(exc: Exception) -> HTTPException:
 _DOWNLOAD_SLOTS = threading.BoundedSemaphore(int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "3")))
 
 
+def _download_direct(url: str, headers: dict, tmpdir: str) -> str:
+    """Fetch a file URL straight into tmpdir, with the same size guard."""
+    path = os.path.join(tmpdir, "roubo.mp4")
+    send_headers = {"User-Agent": UA}
+    send_headers.update({str(k): str(v) for k, v in (headers or {}).items()})
+    total = 0
+    with requests.get(url, headers=send_headers, stream=True,
+                      timeout=(20, DOWNLOAD_TIMEOUT)) as response:
+        response.raise_for_status()
+        with open(path, "wb") as handle:
+            for chunk in response.iter_content(chunk_size=256 * 1024):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise HTTPException(413, f"الفيديو أكبر من {MAX_FILE_MB} ميجا.")
+                handle.write(chunk)
+    if total == 0:
+        raise HTTPException(400, "مقدرتش أنزّل الفيديو، جرب تاني بعد شوية")
+    return path
+
+
 def _download_file(url: str, pick: dict, quality: str) -> str:
     """Fetch the video on the server and return the temp file path.
 
@@ -437,6 +536,11 @@ def _download_file(url: str, pick: dict, quality: str) -> str:
     tmpdir = tempfile.mkdtemp(prefix="roubo_")
     keep_file = False
     try:
+        if pick.get("mode") == "direct_url":
+            path = _download_direct(pick["url"], pick.get("headers") or {}, tmpdir)
+            keep_file = True
+            return path
+
         attempts = []
         if pick["mode"] == "merge":
             fmt = pick["video_id"] + (f"+{pick['audio_id']}" if pick.get("audio_id") else "")
